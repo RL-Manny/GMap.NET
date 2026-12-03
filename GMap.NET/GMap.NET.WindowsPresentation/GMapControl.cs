@@ -282,6 +282,7 @@ namespace GMap.NET.WindowsPresentation
                 Debug.WriteLine("Zoom: " + oldValue + " -> " + value);
 
                 double remainder = value % 1;
+                int levelBefore = mapControl._core.Zoom;
 
                 if (mapControl.ScaleMode != ScaleModes.Integer && remainder != 0 && mapControl.ActualWidth > 0)
                 {
@@ -340,6 +341,13 @@ namespace GMap.NET.WindowsPresentation
                         mapControl._core.ScaleY = 1;
 
                     mapControl._core.Zoom = (int)Math.Floor(value);
+                }
+
+                // e.g. zoom 3 to 2.5 with ScaleDown still draws level 3, just smaller, so the core
+                // has not reloaded anything and the tiles now in view at the sides are missing
+                if (mapControl._core.Zoom == levelBefore)
+                {
+                    mapControl._core.OnScaleChanged();
                 }
 
                 if (mapControl.IsLoaded)

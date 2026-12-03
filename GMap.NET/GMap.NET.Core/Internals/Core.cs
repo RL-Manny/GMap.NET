@@ -803,6 +803,23 @@ namespace GMap.NET.Internals
             }
         }
 
+        /// <summary>
+        ///     setting <see cref="Zoom" /> to the level it is already at does nothing, so when only
+        ///     <see cref="ScaleX" /> or <see cref="ScaleY" /> change this keeps the view inside the
+        ///     world and loads the tiles that the new scale brings into view
+        /// </summary>
+        internal void OnScaleChanged()
+        {
+            if (!IsStarted)
+            {
+                return;
+            }
+
+            UpdateCenterTileXYLocation();
+            _centerTileXYLocationLast = CenterTileXYLocation;
+            UpdateBounds();
+        }
+
         public void UpdateCenterTileXYLocation()
         {
             NormalizeRenderOffset();
