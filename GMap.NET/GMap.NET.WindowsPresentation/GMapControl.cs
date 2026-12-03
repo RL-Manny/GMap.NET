@@ -198,8 +198,10 @@ namespace GMap.NET.WindowsPresentation
                 if (result > map.MaxZoom)
                     result = map.MaxZoom;
 
-                if (result < map.MinZoom)
-                    result = map.MinZoom;
+                double minZoom = map.EffectiveMinZoom;
+
+                if (result < minZoom)
+                    result = minZoom;
 
                 return result;
             }
@@ -411,6 +413,10 @@ namespace GMap.NET.WindowsPresentation
 
         PointLatLng _selectionStart;
         PointLatLng _selectionEnd;
+
+        // where on the control the selection was started, so a wrapping map can tell which way
+        // round the world it was dragged
+        Point _selectionStartLocal;
         readonly Typeface _tileTypeface = new Typeface("Arial");
         bool _showTileGridLines;
 
@@ -446,6 +452,45 @@ namespace GMap.NET.WindowsPresentation
         {
             get { return _core.MinZoom; }
             set { _core.MinZoom = value; }
+        }
+
+        /// <summary>
+        ///     the lowest zoom the map can be at. when scrolling continuously this also keeps the world
+        ///     at least as wide as the control, because a narrower world would repeat across it and
+        ///     show the same place twice, and at least as tall, so there is no empty space above or
+        ///     below it. the floor can fall between whole zoom levels, so zoomed right out the whole
+        ///     world fits the control exactly, unless <see cref="ScaleMode" /> is <c>Integer</c>, which
+        ///     can only show whole levels
+        /// </summary>
+        public double EffectiveMinZoom
+        {
+            get
+            {
+                return GetMinZoomForSize(ActualWidth, ActualHeight);
+            }
+        }
+
+        /// <summary>
+        ///     the lowest zoom the map can be at for a control of the given size
+        /// </summary>
+        double GetMinZoomForSize(double width, double height)
+        {
+            if (!_core.CanWrapX || width <= 0 || height <= 0)
+            {
+                return MinZoom;
+            }
+
+            double fill = Core.ZoomToFillView(width, height,
+                MapProvider.Projection.GetTileMatrixSizePixel(0), true);
+
+            if (_scaleMode == ScaleModes.Integer)
+            {
+                // the small allowance stops a floor that is a whole level in all but rounding
+                // from going up a level
+                fill = Math.Ceiling(fill - 1e-9);
+            }
+
+            return Math.Max(MinZoom, Math.Min(MaxZoom, fill));
         }
 
         /// <summary>
@@ -903,7 +948,29 @@ namespace GMap.NET.WindowsPresentation
             // 50px outside control
             //region = new GRect(-50, -50, (int)constraint.Width + 100, (int)constraint.Height + 100);
 
+            // zoomed right out showing the whole world, so stay that way at the new size
+            bool wasAtFloor = _core.CanWrapX
+                              && Math.Abs(Zoom - GetMinZoomForSize(e.PreviousSize.Width, e.PreviousSize.Height)) < 1e-9;
+
             _core.OnMapSizeChanged((int)constraint.Width, (int)constraint.Height);
+
+            if (_core.CanWrapX)
+            {
+                if (wasAtFloor)
+                {
+                    Zoom = EffectiveMinZoom;
+                }
+
+                // a bigger control needs a closer zoom to keep the world filling it
+                CoerceValue(ZoomProperty);
+
+                // a fractional zoom is scaled about the middle of the control, which has moved
+                if (MapScaleTransform != null)
+                {
+                    MapScaleTransform.CenterX = constraint.Width / 2;
+                    MapScaleTransform.CenterY = constraint.Height / 2;
+                }
+            }
 
             if (_core.IsStarted)
             {
@@ -947,10 +1014,35 @@ namespace GMap.NET.WindowsPresentation
             var localPath = new List<Point>(s.Points.Count);
             var offset = FromLatLngToLocal(s.Points[0]);
 
-            foreach (var i in s.Points)
+            if (_core.CanWrapX)
             {
-                var p = FromLatLngToLocal(i);
-                localPath.Add(new Point(p.X - offset.X, p.Y - offset.Y));
+                // Each point is taken in the copy of the world nearest the point before it, so the
+                // shape follows round through the anti-meridian instead of jumping back across the
+                // map. The first point is in the copy nearest the view, matching the offset.
+                var projection = MapProvider.Projection;
+                long worldWidth = _core.WorldWidthPixels;
+                long lastX = 0;
+
+                for (int i = 0; i < s.Points.Count; i++)
+                {
+                    var world = projection.FromLatLngToPixel(Core.WrapLongitude(s.Points[i]), _core.Zoom);
+
+                    world.X += i == 0
+                        ? _core.WorldOffsetNearestView(world.X)
+                        : Core.ShiftToNearestWorld(world.X, lastX, worldWidth);
+                    lastX = world.X;
+
+                    var p = FromWorldPixelToLocal(world);
+                    localPath.Add(new Point(p.X - offset.X, p.Y - offset.Y));
+                }
+            }
+            else
+            {
+                foreach (var i in s.Points)
+                {
+                    var p = FromLatLngToLocal(i);
+                    localPath.Add(new Point(p.X - offset.X, p.Y - offset.Y));
+                }
             }
 
             var shape = s.CreatePath(localPath, true);
@@ -989,21 +1081,32 @@ namespace GMap.NET.WindowsPresentation
             // One world pixel is 1/scale local pixels, so distances need converting to match
             double scale = MapScaleTransform != null ? Math.Max(MapScaleTransform.ScaleX, 1e-6) : 1.0;
 
-            // Visible area in world pixels, found by converting the four screen corners. Going
-            // via the existing conversions keeps any scale or rotation transform accounted for.
+            // Visible area in world pixels, from the four screen corners. Taken straight from the
+            // map's own offsets rather than by way of lat/lng, because a view straddling the
+            // anti-meridian would otherwise fold back into the world and turn the box inside out.
             double viewMinX = double.MaxValue, viewMinY = double.MaxValue;
             double viewMaxX = double.MinValue, viewMaxY = double.MinValue;
             var corners = new[]
             {
-                FromLocalToLatLng(0, 0),
-                FromLocalToLatLng((int)w, 0),
-                FromLocalToLatLng(0, (int)h),
-                FromLocalToLatLng((int)w, (int)h)
+                new Point(0, 0),
+                new Point(w, 0),
+                new Point(0, h),
+                new Point(w, h)
             };
 
             foreach (var c in corners)
             {
-                var pc = projection.FromLatLngToPixel(c, zoom);
+                var local = c;
+
+                if (MapScaleTransform != null)
+                {
+                    local = MapScaleTransform.Inverse.Transform(local);
+                }
+
+                local = ApplyRotationInversion(local.X, local.Y);
+
+                var pc = _core.FromLocalToWorldPixel((long)local.X, (long)local.Y);
+
                 if (pc.X < viewMinX) viewMinX = pc.X;
                 if (pc.X > viewMaxX) viewMaxX = pc.X;
                 if (pc.Y < viewMinY) viewMinY = pc.Y;
@@ -1019,7 +1122,10 @@ namespace GMap.NET.WindowsPresentation
                 && route.GeometryScale == scale
                 && route.GeometryRotated == IsRotated
                 && viewMinX >= route.ClipMinX && viewMaxX <= route.ClipMaxX
-                && viewMinY >= route.ClipMinY && viewMaxY <= route.ClipMaxY)
+                && viewMinY >= route.ClipMinY && viewMaxY <= route.ClipMaxY
+                && (!_core.CanWrapX
+                    || _core.WorldOffsetNearestView((long)route.GeometryAnchorWorldX)
+                    == route.GeometryWorldOffset))
             {
                 marker.Position = route.GeometryAnchor;
                 return true;
@@ -1041,9 +1147,14 @@ namespace GMap.NET.WindowsPresentation
             List<List<Point>> figures;
             int total = 0;
 
+            // Which repeats of the world the route has to be clipped against. Just the one it is
+            // stored in for an ordinary map, but a wrapping map can be showing the route's own copy
+            // and a neighbouring one at the same time, either side of the anti-meridian.
+            var worldShifts = GetWorldShifts(route, minX, maxX);
+
             for (int attempt = 0; ; attempt++)
             {
-                figures = ClipAndSimplify(route.CacheX, route.CacheY, route.CacheCount,
+                figures = ClipRouteAcrossWorlds(route, worldShifts,
                     minX, minY, maxX, maxY, toleranceSquared);
 
                 total = 0;
@@ -1091,10 +1202,27 @@ namespace GMap.NET.WindowsPresentation
             // centre of the view, or marker.Position would change on every pan and force a
             // rebuild. The anchor cancels out on screen because the geometry offset and the
             // shape's canvas position both come from marker.Position.
-            var anchor = projection.FromPixelToLatLng(
-                new GPoint((long)((minX + maxX) / 2), (long)((minY + maxY) / 2)), zoom);
+            long anchorX = (long)((minX + maxX) / 2);
+
+            if (_core.CanWrapX)
+            {
+                // the clip box can sit outside the world, so name the anchor by the real place it
+                // falls on. picking the copy nearest the view puts it straight back where it was,
+                // and the shape's canvas position is worked out the same way, so the two still agree
+                anchorX = _core.WrapWorldX(anchorX);
+            }
+
+            var anchor = projection.FromPixelToLatLng(new GPoint(anchorX, (long)((minY + maxY) / 2)),
+                zoom);
             var offset = FromLatLngToLocal(anchor);
             route.GeometryAnchor = anchor;
+
+            // remembered so the cheap path above can tell when the anchor has moved into a different
+            // repeat of the world and the geometry is no longer in the right place
+            route.GeometryAnchorWorldX = projection.FromLatLngToPixel(anchor, zoom).X;
+            route.GeometryWorldOffset = _core.CanWrapX
+                ? _core.WorldOffsetNearestView((long)route.GeometryAnchorWorldX)
+                : 0;
 
             // Convert the kept points to local coordinates relative to the anchor. Mirrors
             // FromLatLngToLocal - offset, then scale, then rotation - without the projection.
@@ -1161,8 +1289,10 @@ namespace GMap.NET.WindowsPresentation
         void EnsureRouteCache(GMapRoute route, int zoom)
         {
             int count = route.Points.Count;
+            bool wrap = _core.CanWrapX;
 
-            if (route.CacheZoom == zoom && route.CacheCount == count && route.CacheX != null)
+            if (route.CacheZoom == zoom && route.CacheCount == count && route.CacheX != null
+                && route.CacheWrapped == wrap)
             {
                 return;
             }
@@ -1173,15 +1303,142 @@ namespace GMap.NET.WindowsPresentation
 
             for (int i = 0; i < count; i++)
             {
-                var p = projection.FromLatLngToPixel(route.Points[i], zoom);
+                var point = route.Points[i];
+
+                if (wrap)
+                {
+                    // A path worked out eastwards can easily carry on past 180 rather than coming back
+                    // in at -180. The projection would clamp those to the edge of the world, which
+                    // draws the route pinned to the anti-meridian and loses where it really went.
+                    point = Core.WrapLongitude(point);
+                }
+
+                var p = projection.FromLatLngToPixel(point, zoom);
                 xs[i] = p.X;
                 ys[i] = p.Y;
+            }
+
+            double worldWidth = wrap ? _core.WorldWidthPixels : 0;
+
+            if (wrap && worldWidth > 0)
+            {
+                // A leg going east past the anti-meridian comes back as a lat/lng near -180, which
+                // in world pixels is right the way back at the other side of the map. Follow it into
+                // the next repeat of the world instead, so it is drawn as the short hop it really
+                // is. Whole world widths only, so the point still means the same place.
+                for (int i = 1; i < count; i++)
+                {
+                    // measured against the point before it, which has already been followed round,
+                    // so a route going the whole way round the world keeps building up
+                    double step = xs[i] - xs[i - 1];
+
+                    xs[i] -= Math.Round(step / worldWidth) * worldWidth;
+                }
+            }
+
+            double minX = double.MaxValue, maxX = double.MinValue;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (xs[i] < minX) minX = xs[i];
+                if (xs[i] > maxX) maxX = xs[i];
             }
 
             route.CacheX = xs;
             route.CacheY = ys;
             route.CacheCount = count;
             route.CacheZoom = zoom;
+            route.CacheMinX = count > 0 ? minX : 0;
+            route.CacheMaxX = count > 0 ? maxX : 0;
+            route.CacheWrapped = wrap;
+        }
+
+        /// <summary>
+        ///     most repeats of the world a single route is clipped against, a guard against a
+        ///     pathologically wide clip box asking for an unbounded amount of work
+        /// </summary>
+        const int MaxRouteWorldRepeats = 4;
+
+        /// <summary>
+        ///     the whole world widths a route has to be moved by to land in the clip box. one entry
+        ///     per repeat of the world the route shows up in, and always just {0} when the map does
+        ///     not wrap
+        /// </summary>
+        List<double> GetWorldShifts(GMapRoute route, double minX, double maxX)
+        {
+            var shifts = new List<double>(1);
+
+            double worldWidth = _core.CanWrapX ? _core.WorldWidthPixels : 0;
+
+            if (worldWidth <= 0)
+            {
+                shifts.Add(0);
+                return shifts;
+            }
+
+            // A shift of n world widths is worth clipping when it puts some part of the route inside
+            // the box, so n runs over where the route's own span overlaps it
+            long first = (long)Math.Ceiling((minX - route.CacheMaxX) / worldWidth);
+            long last = (long)Math.Floor((maxX - route.CacheMinX) / worldWidth);
+
+            if (last < first)
+            {
+                // route is outside the box in every repeat, but still clip once so the geometry is
+                // emptied rather than left showing a stale shape
+                shifts.Add(0);
+                return shifts;
+            }
+
+            if (last - first + 1 > MaxRouteWorldRepeats)
+            {
+                last = first + MaxRouteWorldRepeats - 1;
+            }
+
+            for (long n = first; n <= last; n++)
+            {
+                shifts.Add(n * worldWidth);
+            }
+
+            return shifts;
+        }
+
+        /// <summary>
+        ///     clips a route against the box once per repeat of the world it appears in, and puts the
+        ///     results back into the same coordinates the geometry is built in
+        /// </summary>
+        List<List<Point>> ClipRouteAcrossWorlds(GMapRoute route, List<double> worldShifts,
+            double minX, double minY, double maxX, double maxY, double toleranceSquared)
+        {
+            if (worldShifts.Count == 1 && worldShifts[0] == 0)
+            {
+                return ClipAndSimplify(route.CacheX, route.CacheY, route.CacheCount,
+                    minX, minY, maxX, maxY, toleranceSquared);
+            }
+
+            var figures = new List<List<Point>>();
+
+            foreach (double shift in worldShifts)
+            {
+                // Move the box rather than the route, so the cached coordinates are never copied,
+                // then put the shift back on the few points that survived
+                var part = ClipAndSimplify(route.CacheX, route.CacheY, route.CacheCount,
+                    minX - shift, minY, maxX - shift, maxY, toleranceSquared);
+
+                if (shift != 0)
+                {
+                    foreach (var fig in part)
+                    {
+                        for (int i = 0; i < fig.Count; i++)
+                        {
+                            fig[i] = new Point(fig[i].X + shift, fig[i].Y);
+                        }
+                    }
+                }
+
+                figures.AddRange(part);
+            }
+
+            return figures;
         }
 
         /// <summary>
@@ -1427,6 +1684,24 @@ namespace GMap.NET.WindowsPresentation
             }
 
             InvalidateVisual();
+        }
+
+        /// <summary>
+        ///     brings overlays back in step after the map has been moved. usually the overlay canvas
+        ///     just slides with the map, but a rotated or continuously scrolling map needs each
+        ///     overlay's position worked out again - on a wrapping map because the repeat of the
+        ///     world an overlay belongs in changes as the view crosses the anti-meridian
+        /// </summary>
+        void UpdateOverlaysAfterMove()
+        {
+            if (IsRotated || _core.CanWrapX)
+            {
+                ForceUpdateOverlays();
+            }
+            else
+            {
+                UpdateMarkersOffset();
+            }
         }
 
         /// <summary>
@@ -1734,8 +2009,14 @@ namespace GMap.NET.WindowsPresentation
                 int maxZoom = _core.GetMaxZoomToFitRect(rect);
                 if (maxZoom > 0)
                 {
-                    var center =
-                        new PointLatLng(rect.Lat - rect.HeightLat / 2, rect.Lng + rect.WidthLng / 2);
+                    double centerLng = rect.Lng + rect.WidthLng / 2;
+
+                    // the middle of a rect passing through the anti-meridian can read past 180, so
+                    // bring it back to the longitude that means the same place
+                    while (centerLng > 180) centerLng -= 360;
+                    while (centerLng < -180) centerLng += 360;
+
+                    var center = new PointLatLng(rect.Lat - rect.HeightLat / 2, centerLng);
                     Position = center;
 
                     if (maxZoom > MaxZoom)
@@ -1793,6 +2074,8 @@ namespace GMap.NET.WindowsPresentation
                 ? ItemsSource.Cast<GMapMarker>().Where(p => p != null && p.ZIndex == zIndex)
                 : ItemsSource.Cast<GMapMarker>();
 
+            var longitudes = new List<double>();
+
             if (overlays != null)
             {
                 foreach (var m in overlays)
@@ -1822,6 +2105,8 @@ namespace GMap.NET.WindowsPresentation
                         {
                             bottom = m.Position.Lat;
                         }
+
+                        longitudes.Add(m.Position.Lng);
                     }
                 }
             }
@@ -1829,11 +2114,19 @@ namespace GMap.NET.WindowsPresentation
             if (left != double.MaxValue && right != double.MinValue && top != double.MinValue &&
                 bottom != double.MaxValue)
             {
+                if (_core.CanWrapX && Core.TryGetWrappedLngSpan(longitudes, out double wrappedLeft,
+                        out double wrappedRight))
+                {
+                    left = wrappedLeft;
+                    right = wrappedRight;
+                }
+
                 ret = RectLatLng.FromLTRB(left, top, right, bottom);
             }
 
             return ret;
         }
+
 
         /// <summary>
         ///     offset position in pixels
@@ -1859,7 +2152,7 @@ namespace GMap.NET.WindowsPresentation
                 {
                     _core.DragOffset(new GPoint(x, y));
 
-                    UpdateMarkersOffset();
+                    UpdateOverlaysAfterMove();
                     InvalidateVisual(true);
                 }
             }
@@ -1884,7 +2177,7 @@ namespace GMap.NET.WindowsPresentation
                 {
                     _core.SmoothOffset(new GPoint(x, y));
 
-                    UpdateMarkersOffset();
+                    UpdateOverlaysAfterMove();
                     InvalidateVisual(true);
                 }
             }
@@ -2002,6 +2295,40 @@ namespace GMap.NET.WindowsPresentation
             return ret;
         }
 
+        /// <summary>
+        ///     local corners of an area on a wrapping map, both in the same copy of the world, the one
+        ///     nearest the view. the east edge can read past 180, so it is placed by the area's width
+        ///     from the west edge rather than by its own longitude
+        /// </summary>
+        void GetWrappedAreaCorners(RectLatLng area, out GPoint topLeft, out GPoint bottomRight)
+        {
+            var projection = MapProvider.Projection;
+            var west = projection.FromLatLngToPixel(Core.WrapLongitude(area.LocationTopLeft), _core.Zoom);
+            long south = projection.FromLatLngToPixel(area.Bottom, area.Left, _core.Zoom).Y;
+            long width = (long)Math.Round(area.WidthLng / 360 * _core.WorldWidthPixels);
+
+            west.X += _core.WorldOffsetNearestView(west.X + width / 2);
+
+            topLeft = FromWorldPixelToLocal(west);
+            bottomRight = FromWorldPixelToLocal(new GPoint(west.X + width, south));
+        }
+
+        /// <summary>
+        ///     world pixel under a point on the control, in whichever copy of the world is showing
+        ///     there rather than folded back to the real one
+        /// </summary>
+        GPoint LocalToWorldPixel(Point local)
+        {
+            if (MapScaleTransform != null)
+            {
+                local = MapScaleTransform.Inverse.Transform(local);
+            }
+
+            local = ApplyRotationInversion(local.X, local.Y);
+
+            return _core.FromLocalToWorldPixel((long)local.X, (long)local.Y);
+        }
+
         #region UserControl Events
 
         protected override void OnRender(DrawingContext drawingContext)
@@ -2072,6 +2399,11 @@ namespace GMap.NET.WindowsPresentation
             {
                 var p1 = FromLatLngToLocal(SelectedArea.LocationTopLeft);
                 var p2 = FromLatLngToLocal(SelectedArea.LocationRightBottom);
+
+                if (_core.CanWrapX)
+                {
+                    GetWrappedAreaCorners(SelectedArea, out p1, out p2);
+                }
 
                 long x1 = p1.X;
                 long y1 = p1.Y;
@@ -2314,6 +2646,7 @@ namespace GMap.NET.WindowsPresentation
                     var p = e.GetPosition(this);
                     _isSelected = true;
                     _selectionStart = FromLocalToLatLng((int)p.X, (int)p.Y);
+                    _selectionStartLocal = p;
                 }
             }
         }
@@ -2452,13 +2785,13 @@ namespace GMap.NET.WindowsPresentation
                         _core.Drag(_core.MouseCurrent);
                     }
 
-                    if (IsRotated || _scaleMode != ScaleModes.Integer)
+                    if (_scaleMode != ScaleModes.Integer)
                     {
                         ForceUpdateOverlays();
                     }
                     else
                     {
-                        UpdateMarkersOffset();
+                        UpdateOverlaysAfterMove();
                     }
                 }
 
@@ -2481,6 +2814,21 @@ namespace GMap.NET.WindowsPresentation
                         double y1 = Math.Max(p1.Lat, p2.Lat);
                         double x2 = Math.Max(p1.Lng, p2.Lng);
                         double y2 = Math.Min(p1.Lat, p2.Lat);
+
+                        if (_core.CanWrapX)
+                        {
+                            // west is whichever end is further left in the world, and the width is
+                            // what lies between on screen, so an area dragged across the
+                            // anti-meridian is not taken the long way round. its east edge then
+                            // reads past 180
+                            long startX = LocalToWorldPixel(_selectionStartLocal).X;
+                            long endX = LocalToWorldPixel(p).X;
+                            long westX = Math.Min(startX, endX);
+
+                            x1 = MapProvider.Projection.FromPixelToLatLng(
+                                new GPoint(_core.WrapWorldX(westX), 0), _core.Zoom).Lng;
+                            x2 = x1 + Math.Min(360, Math.Abs(endX - startX) * 360.0 / _core.WorldWidthPixels);
+                        }
 
                         SelectedArea = new RectLatLng(y1, x1, x2 - x1, y1 - y2);
                     }
@@ -2630,14 +2978,7 @@ namespace GMap.NET.WindowsPresentation
                             _core.Drag(_core.MouseCurrent);
                         }
 
-                        if (IsRotated)
-                        {
-                            ForceUpdateOverlays();
-                        }
-                        else
-                        {
-                            UpdateMarkersOffset();
-                        }
+                        UpdateOverlaysAfterMove();
                     }
 
                     InvalidateVisual();
@@ -2733,14 +3074,7 @@ namespace GMap.NET.WindowsPresentation
                     {
                         _core.Drag(_core.touchCurrent);
 
-                        if (IsRotated)
-                        {
-                            ForceUpdateOverlays();
-                        }
-                        else
-                        {
-                            UpdateMarkersOffset();
-                        }
+                        UpdateOverlaysAfterMove();
                     }
 
                     InvalidateVisual();
@@ -2911,14 +3245,7 @@ namespace GMap.NET.WindowsPresentation
                                     _core.Drag(_core.MouseCurrent);
                                 }
 
-                                if (IsRotated)
-                                {
-                                    ForceUpdateOverlays();
-                                }
-                                else
-                                {
-                                    UpdateMarkersOffset();
-                                }
+                                UpdateOverlaysAfterMove();
                             }
 
                             InvalidateVisual();
@@ -3127,10 +3454,44 @@ namespace GMap.NET.WindowsPresentation
             return _core.FromLocalToLatLng(x, y);
         }
 
+        /// <summary>
+        ///     local coordinates of a place. on a continuously scrolling map this is in whichever
+        ///     repeat of the world is nearest the middle of the view, so an overlay follows the map
+        ///     through the anti-meridian without ever being duplicated
+        /// </summary>
         public GPoint FromLatLngToLocal(PointLatLng point)
         {
+            if (_core.CanWrapX)
+            {
+                // a longitude past 180 means the same place as one inside the range, but the projection
+                // would clamp it to the edge of the world instead of wrapping it round
+                point = Core.WrapLongitude(point);
+            }
+
             var ret = _core.FromLatLngToLocal(point);
 
+            if (_core.CanWrapX)
+            {
+                long worldX = MapProvider.Projection.FromLatLngToPixel(point, _core.Zoom).X;
+                ret.X += _core.WorldOffsetNearestView(worldX);
+            }
+
+            return ApplyMapTransforms(ret);
+        }
+
+        /// <summary>
+        ///     local coordinates of a world pixel, in whichever copy of the world it names
+        /// </summary>
+        GPoint FromWorldPixelToLocal(GPoint world)
+        {
+            world.Offset(_core.RenderOffset);
+            world.OffsetNegative(_core.CompensationOffset);
+
+            return ApplyMapTransforms(world);
+        }
+
+        GPoint ApplyMapTransforms(GPoint ret)
+        {
             if (MapScaleTransform != null)
             {
                 var tp = MapScaleTransform.Transform(new Point(ret.X, ret.Y));

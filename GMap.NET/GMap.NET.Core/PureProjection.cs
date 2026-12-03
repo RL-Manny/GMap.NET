@@ -52,6 +52,19 @@ namespace GMap.NET
         }
 
         /// <summary>
+        ///     true if the projection covers a full 360 degrees of longitude, so its east and west
+        ///     edges meet and the map can be scrolled through them continuously. false for
+        ///     projections covering only a region, where scrolling off the edge is meaningless.
+        /// </summary>
+        public virtual bool WrapsLongitude
+        {
+            get
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
         ///     get pixel coordinates from lat/lng
         /// </summary>
         /// <param name="lat"></param>
@@ -221,6 +234,27 @@ namespace GMap.NET
         /// </summary>
         public List<GPoint> GetAreaTileList(RectLatLng rect, int zoom, int padding)
         {
+            // An area crossing the anti-meridian has its east edge past 180. Take the part each side
+            // of it separately, or the east edge would be pulled back to 180 and the rest missed.
+            if (WrapsLongitude && rect.WidthLng > 0 && rect.Right > 180 && rect.Left < 180)
+            {
+                var west = RectLatLng.FromLTRB(rect.Left, rect.Top, 180, rect.Bottom);
+                var east = RectLatLng.FromLTRB(-180, rect.Top, Math.Min(180, rect.Right - 360), rect.Bottom);
+
+                var both = GetAreaTileList(west, zoom, padding);
+                var seen = new HashSet<GPoint>(both);
+
+                foreach (var tile in GetAreaTileList(east, zoom, padding))
+                {
+                    if (seen.Add(tile))
+                    {
+                        both.Add(tile);
+                    }
+                }
+
+                return both;
+            }
+
             var topLeft = FromPixelToTileXY(FromLatLngToPixel(rect.LocationTopLeft, zoom));
             var rightBottom = FromPixelToTileXY(FromLatLngToPixel(rect.LocationRightBottom, zoom));
 

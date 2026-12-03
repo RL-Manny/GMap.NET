@@ -501,8 +501,313 @@ namespace GMap.NET.Internals
             }
         }
 
+        /// <summary>
+        ///     true when the map scrolls east and west without end, through the anti-meridian. it
+        ///     always does when the projection's east and west edges meet; a projection covering only
+        ///     a region stops at its edges
+        /// </summary>
+        internal bool CanWrapX
+        {
+            get
+            {
+                return Provider != null
+                       && Provider.Projection != null
+                       && Provider.Projection.WrapsLongitude;
+            }
+        }
+
+        /// <summary>
+        ///     width of the whole world in pixels at the current zoom. the map repeats every this
+        ///     many pixels, which is what makes wrapping possible
+        /// </summary>
+        internal long WorldWidthPixels
+        {
+            get
+            {
+                return Provider.Projection.GetTileMatrixSizePixel(Zoom).Width;
+            }
+        }
+
+        /// <summary>
+        ///     height of the whole world in pixels at the current zoom
+        /// </summary>
+        internal long WorldHeightPixels
+        {
+            get
+            {
+                return Provider.Projection.GetTileMatrixSizePixel(Zoom).Height;
+            }
+        }
+
+        /// <summary>
+        ///     brings a longitude back into -180..180, which means the same place.
+        ///     <para>
+        ///     Worth doing before projecting, because the projection clamps anything outside that range
+        ///     to the edge of the world instead of wrapping it. A caller working out a path eastwards
+        ///     can easily produce 181 rather than -179, and once it has been clamped the real position
+        ///     cannot be recovered - it shows up as a line pinned to the anti-meridian.
+        ///     </para>
+        /// </summary>
+        internal static PointLatLng WrapLongitude(PointLatLng point)
+        {
+            if (point.Lng >= -180 && point.Lng <= 180)
+            {
+                return point;
+            }
+
+            return new PointLatLng(point.Lat, WrapLongitude(point.Lng));
+        }
+
+        /// <summary>
+        ///     brings a longitude back into -180..180, which means the same place
+        /// </summary>
+        internal static double WrapLongitude(double lng)
+        {
+            if (lng >= -180 && lng <= 180)
+            {
+                return lng;
+            }
+
+            lng = (lng + 180) % 360;
+
+            if (lng < 0)
+            {
+                lng += 360;
+            }
+
+            return lng - 180;
+        }
+
+        /// <summary>
+        ///     brings an x coordinate back into 0..width, which is the same place on a map that repeats
+        ///     every width
+        /// </summary>
+        internal static long FoldX(long x, long width)
+        {
+            if (width <= 0)
+            {
+                return x;
+            }
+
+            return (x % width + width) % width;
+        }
+
+        /// <summary>
+        ///     brings a tile column back into the world's own columns, min to max
+        /// </summary>
+        internal static long FoldTileX(long x, long minX, long maxX)
+        {
+            return minX + FoldX(x - minX, maxX - minX + 1);
+        }
+
+        /// <summary>
+        ///     whole world widths to add to a world x so it lands in the copy of the world nearest the
+        ///     given centre
+        /// </summary>
+        internal static long ShiftToNearestWorld(long worldX, long centerX, long worldWidth)
+        {
+            if (worldWidth <= 0)
+            {
+                return 0;
+            }
+
+            return (long)Math.Round((centerX - worldX) / (double)worldWidth) * worldWidth;
+        }
+
+        /// <summary>
+        ///     the zoom at which the world is exactly as wide as the view, and when asked exactly as
+        ///     tall too, whichever needs the closer zoom. can be between whole zoom levels
+        /// </summary>
+        /// <param name="viewWidth">width of the view in pixels</param>
+        /// <param name="viewHeight">height of the view in pixels</param>
+        /// <param name="worldAtZoomZero">size of the whole world in pixels at zoom 0</param>
+        /// <param name="fillHeight">true to fill the height of the view as well as its width</param>
+        internal static double ZoomToFillView(double viewWidth, double viewHeight, GSize worldAtZoomZero,
+            bool fillHeight)
+        {
+            double zoom = double.MinValue;
+
+            if (viewWidth > 0 && worldAtZoomZero.Width > 0)
+            {
+                zoom = Math.Log(viewWidth / worldAtZoomZero.Width, 2);
+            }
+
+            if (fillHeight && viewHeight > 0 && worldAtZoomZero.Height > 0)
+            {
+                zoom = Math.Max(zoom, Math.Log(viewHeight / worldAtZoomZero.Height, 2));
+            }
+
+            return zoom;
+        }
+
+        /// <summary>
+        ///     where the middle of the view can be along one axis so the view stays inside the world.
+        ///     the middle of the world when the view is bigger than it
+        /// </summary>
+        /// <param name="center">middle of the view, in world pixels</param>
+        /// <param name="halfView">half the size of the view, in world pixels</param>
+        /// <param name="worldSize">size of the world, in pixels</param>
+        internal static double ClampCenterToWorld(double center, double halfView, long worldSize)
+        {
+            if (halfView * 2 >= worldSize)
+            {
+                return worldSize / 2.0;
+            }
+
+            return Math.Max(halfView, Math.Min(worldSize - halfView, center));
+        }
+
+        /// <summary>
+        ///     finds the narrowest run of longitude holding all the given ones, allowing it to pass
+        ///     through the anti-meridian. taking the plain smallest and largest instead would call a
+        ///     pair either side of it the whole width of the world apart. returns false when the run
+        ///     does not cross, so the plain answer was already the narrowest
+        /// </summary>
+        internal static bool TryGetWrappedLngSpan(List<double> longitudes, out double left, out double right)
+        {
+            left = 0;
+            right = 0;
+
+            if (longitudes.Count < 2)
+            {
+                return false;
+            }
+
+            var sorted = new List<double>(longitudes);
+            sorted.Sort();
+
+            int last = sorted.Count - 1;
+
+            // The run to keep is everything but the widest gap between neighbours. Start with the
+            // gap that leaves the east end and comes back in at the west, which is the one the plain
+            // smallest-to-largest answer already leaves out.
+            double widestGap = sorted[0] + 360 - sorted[last];
+            int gapStartsAt = last;
+
+            for (int i = 1; i < sorted.Count; i++)
+            {
+                double gap = sorted[i] - sorted[i - 1];
+
+                if (gap > widestGap)
+                {
+                    widestGap = gap;
+                    gapStartsAt = i - 1;
+                }
+            }
+
+            // widest gap is the one that wraps, so the markers do not straddle the anti-meridian and
+            // smallest to largest was already the narrowest run
+            if (gapStartsAt == last)
+            {
+                return false;
+            }
+
+            // Run starts just east of the gap and carries on through the anti-meridian. Kept as one
+            // continuous stretch, so the right edge can read past 180.
+            left = sorted[gapStartsAt + 1];
+            right = sorted[gapStartsAt] + 360;
+
+            return true;
+        }
+
+        /// <summary>
+        ///     brings a world x coordinate back into the single real world
+        /// </summary>
+        internal long WrapWorldX(long x)
+        {
+            return FoldX(x, WorldWidthPixels);
+        }
+
+        /// <summary>
+        ///     world x of the middle of the view, in whichever copy of the world the view is on
+        /// </summary>
+        long ViewCenterWorldX
+        {
+            get
+            {
+                return Width / 2 - RenderOffset.X + CompensationOffset.X;
+            }
+        }
+
+        /// <summary>
+        ///     how far a world x coordinate has to move to land in the copy of the world nearest the
+        ///     middle of the view. always a whole number of world widths, so it never changes which
+        ///     place the coordinate refers to
+        /// </summary>
+        internal long WorldOffsetNearestView(long worldX)
+        {
+            if (!CanWrapX)
+            {
+                return 0;
+            }
+
+            return ShiftToNearestWorld(worldX, ViewCenterWorldX, WorldWidthPixels);
+        }
+
+        /// <summary>
+        ///     folds the render offset back down by whole world widths, so panning east or west for
+        ///     ever cannot run it away from the world it is meant to be showing. the map looks
+        ///     identical either way, because it repeats every world width
+        /// </summary>
+        void NormalizeRenderOffset()
+        {
+            if (!CanWrapX)
+            {
+                return;
+            }
+
+            long centerX = ViewCenterWorldX;
+            long shift = centerX - WrapWorldX(centerX);
+
+            if (shift == 0)
+            {
+                return;
+            }
+
+            RenderOffset.X += shift;
+
+            // the drag in progress recomputes the render offset from this each time the mouse
+            // moves, so it has to move with it or the next move would undo the fold
+            _dragPoint.X += shift;
+        }
+
+        /// <summary>
+        ///     holds the view inside the world's north and south edges, allowing for a fractional zoom
+        ///     scaling the view. unlike the east/west fold this really does refuse to move, so the drag
+        ///     point is deliberately left alone - shifting it too would make the map ignore the first
+        ///     part of a drag back the other way instead of following the mouse straight away
+        /// </summary>
+        void ClampRenderOffsetYToWorld()
+        {
+            if (Provider == null || Provider.Projection == null)
+            {
+                return;
+            }
+
+            long worldHeight = WorldHeightPixels;
+
+            if (worldHeight <= 0)
+            {
+                return;
+            }
+
+            // a fractional zoom draws this zoom scaled about the middle of the view, so the view
+            // covers Height * ScaleY world pixels
+            double halfView = Height / 2.0 * ScaleY;
+            double center = Height / 2.0 - RenderOffset.Y + CompensationOffset.Y;
+            double clamped = ClampCenterToWorld(center, halfView, worldHeight);
+
+            if (clamped != center)
+            {
+                RenderOffset.Y = (long)Math.Round(Height / 2.0 + CompensationOffset.Y - clamped);
+            }
+        }
+
         public void UpdateCenterTileXYLocation()
         {
+            NormalizeRenderOffset();
+            ClampRenderOffsetYToWorld();
+
             var center = FromLocalToLatLng(Width / 2, Height / 2);
             var centerPixel = Provider.Projection.FromLatLngToPixel(center, Zoom);
             CenterTileXYLocation = Provider.Projection.FromPixelToTileXY(centerPixel);
@@ -547,6 +852,11 @@ namespace GMap.NET.Internals
         {
             get
             {
+                if (Provider.Projection != null && CanWrapX)
+                {
+                    return WrappedViewArea;
+                }
+
                 if (Provider.Projection != null)
                 {
                     var p = FromLocalToLatLng(0, 0);
@@ -556,6 +866,34 @@ namespace GMap.NET.Internals
                 }
 
                 return RectLatLng.Empty;
+            }
+        }
+
+        /// <summary>
+        ///     the view area on a wrapping map. the west edge is the left of the view, and the east
+        ///     edge reads past 180 when the view crosses the anti-meridian, so the rect is never
+        ///     inside out. allows for a fractional zoom scaling the view
+        /// </summary>
+        RectLatLng WrappedViewArea
+        {
+            get
+            {
+                double halfWidth = Width / 2.0 * ScaleX;
+                double halfHeight = Height / 2.0 * ScaleY;
+
+                var topLeft = FromLocalToWorldPixel((long)Math.Round(Width / 2.0 - halfWidth),
+                    (long)Math.Round(Height / 2.0 - halfHeight));
+                var bottomRight = FromLocalToWorldPixel((long)Math.Round(Width / 2.0 + halfWidth),
+                    (long)Math.Round(Height / 2.0 + halfHeight));
+
+                double widthLng = Math.Min(360, (bottomRight.X - topLeft.X) * 360.0 / WorldWidthPixels);
+
+                var west = Provider.Projection.FromPixelToLatLng(
+                    new GPoint(WrapWorldX(topLeft.X), topLeft.Y), Zoom);
+                var south = Provider.Projection.FromPixelToLatLng(
+                    new GPoint(WrapWorldX(topLeft.X), bottomRight.Y), Zoom);
+
+                return RectLatLng.FromLTRB(west.Lng, west.Lat, west.Lng + widthLng, south.Lat);
             }
         }
 
@@ -571,7 +909,27 @@ namespace GMap.NET.Internals
             p.OffsetNegative(RenderOffset);
             p.Offset(CompensationOffset);
 
+            if (CanWrapX)
+            {
+                // the point may be in a repeat of the world either side of the real one, and every
+                // repeat means the same place
+                p.X = WrapWorldX(p.X);
+            }
+
             return Provider.Projection.FromPixelToLatLng(p, Zoom);
+        }
+
+        /// <summary>
+        ///     world pixel coordinates from local control coordinates, keeping the copy of the world
+        ///     the caller is looking at rather than folding back to the real one
+        /// </summary>
+        internal GPoint FromLocalToWorldPixel(long x, long y)
+        {
+            var p = new GPoint(x, y);
+            p.OffsetNegative(RenderOffset);
+            p.Offset(CompensationOffset);
+
+            return p;
         }
 
         /// <summary>
@@ -607,7 +965,18 @@ namespace GMap.NET.Internals
                     var p1 = Provider.Projection.FromLatLngToPixel(rect.LocationTopLeft, i);
                     var p2 = Provider.Projection.FromLatLngToPixel(rect.LocationRightBottom, i);
 
-                    if (p2.X - p1.X <= Width + 10 && p2.Y - p1.Y <= Height + 10)
+                    long widthPx = p2.X - p1.X;
+
+                    // A rect passing through the anti-meridian has a right edge reading past 180,
+                    // which the projection would pull back to 180 and make the rect look narrow
+                    // enough for any zoom. Take its width from the longitudes instead.
+                    if (CanWrapX && rect.WidthLng > 0 && rect.Right > 180)
+                    {
+                        widthPx = (long)(rect.WidthLng / 360 *
+                                         Provider.Projection.GetTileMatrixSizePixel(i).Width);
+                    }
+
+                    if (widthPx <= Width + 10 && p2.Y - p1.Y <= Height + 10)
                     {
                         zoom = i;
                     }
@@ -1382,35 +1751,43 @@ namespace GMap.NET.Internals
                         p.X += i;
                         p.Y += j;
 
-#if ContinuesMap
-               // ----------------------------
-               if(p.X < minOfTiles.Width)
-               {
-                  p.X += (maxOfTiles.Width + 1);
-               }
+                        bool wrapX = CanWrapX;
 
-               if(p.X > maxOfTiles.Width)
-               {
-                  p.X -= (maxOfTiles.Width + 1);
-               }
-               // ----------------------------
-#endif
-
-                        if (p.X >= _minOfTiles.Width && p.Y >= _minOfTiles.Height && p.X <= _maxOfTiles.Width &&
-                            p.Y <= _maxOfTiles.Height)
+                        // when wrapping, a tile east or west of the world is a repeat of one inside
+                        // it, so only the north/south edges are a real limit
+                        if (p.Y < _minOfTiles.Height || p.Y > _maxOfTiles.Height)
                         {
-                            var dt = new DrawTile()
-                            {
-                                PosXY = p,
-                                PosPixel = new GPoint(p.X * TileRect.Width, p.Y * TileRect.Height),
-                                DistanceSqr = (CenterTileXYLocation.X - p.X) * (CenterTileXYLocation.X - p.X) +
-                                              (CenterTileXYLocation.Y - p.Y) * (CenterTileXYLocation.Y - p.Y)
-                            };
+                            continue;
+                        }
 
-                            if (!TileDrawingList.Contains(dt))
-                            {
-                                TileDrawingList.Add(dt);
-                            }
+                        if (!wrapX && (p.X < _minOfTiles.Width || p.X > _maxOfTiles.Width))
+                        {
+                            continue;
+                        }
+
+                        // which tile to fetch and cache, folded back into the real world, so every
+                        // repeat on screen shares the one download
+                        var posXY = p;
+
+                        if (wrapX)
+                        {
+                            posXY.X = FoldTileX(p.X, _minOfTiles.Width, _maxOfTiles.Width);
+                        }
+
+                        var dt = new DrawTile()
+                        {
+                            PosXY = posXY,
+
+                            // where to draw it, left unfolded so the tile appears in the repeat of
+                            // the world the user has scrolled to
+                            PosPixel = new GPoint(p.X * TileRect.Width, p.Y * TileRect.Height),
+                            DistanceSqr = (CenterTileXYLocation.X - p.X) * (CenterTileXYLocation.X - p.X) +
+                                          (CenterTileXYLocation.Y - p.Y) * (CenterTileXYLocation.Y - p.Y)
+                        };
+
+                        if (!TileDrawingList.Contains(dt))
+                        {
+                            TileDrawingList.Add(dt);
                         }
                     }
                 }

@@ -44,6 +44,14 @@ namespace GMap.NET.Projections
             }
         }
 
+        public override bool WrapsLongitude
+        {
+            get
+            {
+                return true;
+            }
+        }
+
         public override GPoint FromLatLngToPixel(double lat, double lng, int zoom)
         {
             var ret = GPoint.Empty;

@@ -230,6 +230,8 @@ namespace GMap.NET.WindowsPresentation
         {
             if (Map != null)
             {
+                // wrapped, so on a continuously scrolling map the marker is placed in the repeat of
+                // the world the user is looking at instead of only the one either side of Greenwich
                 var p = Map.FromLatLngToLocal(Position);
                 p.Offset(-(long)Map.MapTranslateTransform.X, -(long)Map.MapTranslateTransform.Y);
 

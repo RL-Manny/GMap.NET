@@ -20,7 +20,9 @@ namespace GMap.NET.Internals
 
         public bool Equals(DrawTile other)
         {
-            return PosXY == other.PosXY;
+            // where it is drawn counts as well as which tile it is, because on a wrapping map the
+            // same tile appears once in every repeat of the world that is on screen
+            return PosXY == other.PosXY && PosPixel == other.PosPixel;
         }
 
         #endregion

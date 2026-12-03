@@ -31,6 +31,14 @@ namespace GMap.NET.WindowsPresentation
         internal double[] CacheX;
         internal double[] CacheY;
 
+        // How far east and west the cached coordinates reach. On a wrapping map they can fall
+        // outside the world, because a route crossing the anti-meridian is kept as one continuous
+        // run rather than jumping back across the map. Used to work out which repeats of the world
+        // the route could show up in.
+        internal double CacheMinX;
+        internal double CacheMaxX;
+        internal bool CacheWrapped;
+
         // The box the geometry was clipped to. The shape holds every part of the route inside it,
         // so it stays correct until the view leaves the box or the zoom changes.
         internal bool GeometryValid;
@@ -41,6 +49,13 @@ namespace GMap.NET.WindowsPresentation
         internal double GeometryScale;
         internal bool GeometryRotated;
         internal PointLatLng GeometryAnchor;
+
+        // Which repeat of the world the geometry was built for, and the anchor's world x it was
+        // worked out from. The shape's position on the canvas comes from the anchor, so if the view
+        // moves far enough that the anchor belongs in a different repeat, the geometry has to be
+        // rebuilt or it would jump a whole world sideways.
+        internal double GeometryWorldOffset;
+        internal double GeometryAnchorWorldX;
 
         /// <summary>
         ///     throws away the cached coordinates and geometry so they are rebuilt on the next
